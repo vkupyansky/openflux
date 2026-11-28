@@ -1,4 +1,4 @@
-[English](README.md) · **Русский**
+[![English](https://img.shields.io/badge/English-181717?style=for-the-badge)](README.md)
 
 # Патчи сборки OpenFlux
 
