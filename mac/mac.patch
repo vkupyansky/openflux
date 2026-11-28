@@ -1,0 +1,192 @@
+--- /dev/null
++++ b/netbind/netbind_darwin.go
+@@ -0,0 +1,90 @@
++//go:build darwin
++
++package netbind
++
++import (
++	"fmt"
++	"net"
++	"net/http"
++	"strings"
++	"syscall"
++
++	"github.com/gorilla/websocket"
++)
++
++// Browser clients deliberately use en0, never the current default route:
++// a running VPN can own that route and would make the carrier depend on it.
++func BindDefault() (uint32, error) {
++	iface, err := physicalEn0()
++	if err != nil {
++		return 0, err
++	}
++	install(darwinEn0Control)
++	websocket.DefaultDialer.Proxy = nil
++	if transport, ok := http.DefaultTransport.(*http.Transport); ok {
++		transport.CloseIdleConnections()
++		transport.Proxy = nil // Do not inherit a local VPN proxy from the environment.
++	}
++	return uint32(iface.Index), nil
++}
++
++func validateEn0(iface *net.Interface) error {
++	if iface == nil || iface.Name != "en0" || iface.Index <= 0 || iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
++		return fmt.Errorf("physical en0 interface is unavailable")
++	}
++	return nil
++}
++
++func physicalEn0() (*net.Interface, error) {
++	iface, err := net.InterfaceByName("en0")
++	if err != nil {
++		return nil, fmt.Errorf("physical en0 interface: %w", err)
++	}
++	if err := validateEn0(iface); err != nil {
++		return nil, err
++	}
++	return iface, nil
++}
++
++func darwinEn0Control(network, address string, raw syscall.RawConn) error {
++	// IPC and loopback proxies stay local even when physical Wi-Fi is down.
++	if strings.HasPrefix(network, "unix") {
++		return nil
++	}
++	host, _, err := net.SplitHostPort(address)
++	if err != nil {
++		return fmt.Errorf("invalid socket destination")
++	}
++	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
++		return nil
++	}
++	// Resolve en0 on every new socket so a replaced interface cannot silently
++	// leave us bound to an old index belonging to a VPN.
++	iface, err := physicalEn0()
++	if err != nil {
++		return err
++	}
++	return darwinBindSocket(network, raw, iface.Index)
++}
++
++func darwinBindSocket(network string, raw syscall.RawConn, index int) error {
++	var level, option int
++	switch network {
++	case "tcp4", "udp4":
++		level, option = syscall.IPPROTO_IP, syscall.IP_BOUND_IF
++	case "tcp6", "udp6":
++		level, option = syscall.IPPROTO_IPV6, syscall.IPV6_BOUND_IF
++	default:
++		return fmt.Errorf("unsupported physical socket network %q", network)
++	}
++	var bindErr error
++	if err := raw.Control(func(fd uintptr) {
++		bindErr = syscall.SetsockoptInt(int(fd), level, option, index)
++	}); err != nil {
++		return err
++	}
++	if bindErr != nil {
++		return fmt.Errorf("binding socket to en0: %w", bindErr)
++	}
++	return nil
++}
+--- /dev/null
++++ b/netbind/physical_resolver.go
+@@ -0,0 +1,38 @@
++package netbind
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"net/netip"
++	"strconv"
++	"time"
++)
++
++// BindResolver uses one explicit physical DNS IP:port for both UDP and TCP.
++// The stdlib still creates/parses DNS messages; its system-server argument is
++// deliberately ignored. macOS /etc/resolv.conf can contain no nameservers.
++func BindResolver(address string) error {
++	host, port, err := net.SplitHostPort(address)
++	if err != nil {
++		return fmt.Errorf("physical DNS must be an IP:port")
++	}
++	ip, err := netip.ParseAddr(host)
++	if err != nil || !ip.IsValid() || ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || (ip.Zone() != "" && ip.Zone() != "en0") {
++		return fmt.Errorf("physical DNS must be a unicast IP outside loopback")
++	}
++	number, err := strconv.Atoi(port)
++	if err != nil || number < 1 || number > 65535 {
++		return fmt.Errorf("physical DNS port must be 1..65535")
++	}
++	if !Bound() {
++		return fmt.Errorf("physical interface must be bound before DNS")
++	}
++	net.DefaultResolver = &net.Resolver{
++		PreferGo: true,
++		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
++			return Dialer(10*time.Second).DialContext(ctx, network, address)
++		},
++	}
++	return nil
++}
+--- a/main.go
++++ b/main.go
+@@ -220,6 +220,7 @@
+ 	fmt.Print("written by p1neappleXpress\n")
+ 
+ 	role := flag.String("role", roleClient, "client | exit | bench-send | bench-sink")
++	physicalDNS := flag.String("physical-dns", "", "Browser client physical DNS IP:port; required on macOS, no system fallback")
+ 	inbound := flag.String("inbound", "", "tun | socks5 (client only; default: tun on macOS, socks5 elsewhere)")
+ 	transportType := flag.String("transport", "yandex", "Transport type (yandex, vyandex, oneme, cupsonline, mailru, telemost)")
+ 	mode := flag.String("mode", "", "Exit-node mode: l3 (default; Linux as root, or Windows as Administrator with WinDivert) or l4 (works everywhere)")
+@@ -528,6 +529,23 @@
+ 		log.Fatalf("unknown --role=%q (want client|exit|bench-send|bench-sink)", *role)
+ 	}
+ 
++	// This browser client must keep its carriers off Happ and other full tunnels.
++	if *role == roleClient && runtime.GOOS == "darwin" {
++		if *inbound != inboundSOCKS5 {
++			log.Fatal("browser client requires --inbound=socks5")
++		}
++		if *physicalDNS == "" {
++			log.Fatal("browser client requires --physical-dns IP:port")
++		}
++		if _, err := netbind.BindDefault(); err != nil {
++			log.Fatalf("browser network binding: %v", err)
++		}
++		if err := netbind.BindResolver(*physicalDNS); err != nil {
++			log.Fatalf("browser physical DNS: %v", err)
++		}
++		log.Print("browser carriers bound to en0 with explicit physical DNS")
++	}
++
+ 	// Windows full tunnel: bind the core's sockets to the real interface
+ 	// before any transport dials, so the carriers stay out of the tunnel
+ 	// once it takes the default route (see package netbind).
+--- a/netbind/netbind_other.go
++++ b/netbind/netbind_other.go
+@@ -1,4 +1,4 @@
+-//go:build !windows
++//go:build !windows && !darwin
+ 
+ package netbind
+ 
+--- a/transport/yandex/dial.go
++++ b/transport/yandex/dial.go
+@@ -29,8 +29,11 @@
+ // falls through to IPv6 in time instead of eating the whole connect budget.
+ const carrierDialTimeout = 10 * time.Second
+ 
+-// lookupIPAddr is the resolver; replaced in tests.
+-var lookupIPAddr = net.DefaultResolver.LookupIPAddr
++// Resolve with the current resolver, including a physical DNS resolver installed
++// after package initialization. Capturing DefaultResolver here bypasses en0 DNS.
++var lookupIPAddr = func(ctx context.Context, host string) ([]net.IPAddr, error) {
++	return net.DefaultResolver.LookupIPAddr(ctx, host)
++}
+ 
+ // dialIPv4First is a DialContext that tries a host's IPv4 addresses before its
+ // IPv6 ones. It follows the interface binding of package netbind.

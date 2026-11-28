@@ -1,0 +1,36 @@
+--- a/tunnel/ptb_test.go
++++ b/tunnel/ptb_test.go
+@@ -50,6 +50,7 @@
+ 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+ 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+ 	})
++	defer peer.Close()
+ 	peerLink := channel.New(4096, 16000, "")
+ 	if err := peer.CreateNIC(1, peerLink); err != nil {
+ 		t.Fatal(err)
+@@ -82,6 +83,7 @@
+ 	}()
+ 
+ 	tun := NewTCPTunnelMode(trans, false, ExitModeL4)
++	defer tun.Close()
+ 	if got := tun.tunnelEP.MTU(); got != 16000 {
+ 		t.Fatalf("tunnel MTU = %d, want the carrier's 16000", got)
+ 	}
+--- a/tunnel/tunnel_test.go
++++ b/tunnel/tunnel_test.go
+@@ -120,6 +120,7 @@
+ 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+ 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+ 	})
++	defer peer.Close()
+ 	peerLink := channel.New(4096, 1500, "")
+ 	if err := peer.CreateNIC(1, peerLink); err != nil {
+ 		t.Fatalf("peer CreateNIC: %v", err)
+@@ -152,6 +153,7 @@
+ 	}()
+ 
+ 	tun := NewTCPTunnelMode(trans, false, ExitModeL4)
++	defer tun.Close()
+ 
+ 	ln, err := gonet.ListenTCP(peer, tcpip.FullAddress{NIC: 1, Addr: peerAddr, Port: 9000}, ipv4.ProtocolNumber)
+ 	if err != nil {

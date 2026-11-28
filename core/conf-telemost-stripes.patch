@@ -1,0 +1,139 @@
+--- a/main.go
++++ b/main.go
+@@ -551,14 +551,9 @@
+ 			if t.Name == "" {
+ 				continue
+ 			}
+-			spec := transportSpec{
+-				Name:     t.Name,
+-				Type:     t.Values["Type"],
+-				Priority: confInt(t.Values["Priority"], 50),
+-				URL:      t.Values["URL"],
+-			}
+-			if spec.Type == "" {
+-				spec.Type = t.Name
++			spec, err := transportSpecFromConf(t)
++			if err != nil {
++				log.Fatalf("--config: [Transport %s] %v", t.Name, err)
+ 			}
+ 			if spec.Type == "direct" {
+ 				spec.Params = map[string]interface{}{
+--- a/transport_spec.go
++++ b/transport_spec.go
+@@ -18,6 +18,48 @@
+ 	Priority int
+ 	URL      string
+ 	Params   map[string]interface{}
++}
++
++// transportSpecFromConf keeps explicit Telemost lane limits in the same specs
++// used by the CLI bootstrap and --share. Ignoring Stripes silently selects the
++// registry's adaptive multi-lane default, which can exceed a mobile peer's budget.
++func transportSpecFromConf(t confTransport) (transportSpec, error) {
++	spec := transportSpec{Name: t.Name, Type: t.Values["Type"], Priority: confInt(t.Values["Priority"], 50), URL: t.Values["URL"]}
++	if spec.Type == "" {
++		spec.Type = t.Name
++	}
++	if spec.Type != "telemost" {
++		return spec, nil
++	}
++	stripes, haveStripes := t.Values["Stripes"]
++	maximum, haveMaximum := t.Values["StripesMax"]
++	if !haveStripes && !haveMaximum {
++		return spec, nil
++	}
++	params := map[string]interface{}{}
++	fixed := 0
++	if haveStripes {
++		if stripes != "auto" {
++			n, err := strconv.Atoi(stripes)
++			if err != nil || n < 1 {
++				return transportSpec{}, fmt.Errorf("Stripes must be auto or a positive integer")
++			}
++			fixed = n
++		}
++		params["stripes"] = stripes
++	}
++	if haveMaximum {
++		n, err := strconv.Atoi(maximum)
++		if err != nil || n < 1 || n < fixed {
++			return transportSpec{}, fmt.Errorf("StripesMax must be a positive integer at least Stripes")
++		}
++		params["stripes_max"] = maximum
++	} else if fixed > 0 {
++		// A fixed lane count is also the cap: a remote peer must not grow it.
++		params["stripes_max"] = stripes
++	}
++	spec.Params = params
++	return spec, nil
+ }
+ 
+ // parseTransportList parses "direct:100,yandex:50,mailru:30".
+--- /dev/null
++++ b/transport_conf_stripes_test.go
+@@ -0,0 +1,65 @@
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestBuildTransportSpecsPreservesTelemostConfStripes(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "profile.conf")
++	conf := "[Interface]\nRole = client\n[Transport call]\nType = telemost\nPriority = 80\nURL = https://telemost.yandex.ru/j/12345678\nStripes = 1\n"
++	if err := os.WriteFile(path, []byte(conf), 0600); err != nil {
++		t.Fatal(err)
++	}
++	parsed, err := parseConf(path)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(parsed.Transports) != 1 {
++		t.Fatal("transport section lost")
++	}
++	spec, err := transportSpecFromConf(parsed.Transports[0])
++	if err != nil {
++		t.Fatal(err)
++	}
++	specs := buildTransportSpecs([]transportSpec{spec}, map[string]string{"telemost": "https://example.invalid/override"}, nil)
++	got := specs[0]
++	if got.Name != "call" || got.Type != "telemost" || got.Priority != 80 || got.URL != "https://example.invalid/override" {
++		t.Fatalf("configuration changed: %+v", got)
++	}
++	if got.Params["stripes"] != "1" || got.Params["stripes_max"] != "1" {
++		t.Fatalf("one-lane limits lost: %+v", got.Params)
++	}
++}
++
++func TestBuildTransportSpecsTelemostConfValidation(t *testing.T) {
++	for _, values := range []map[string]string{
++		{"Stripes": ""}, {"Stripes": "0"}, {"Stripes": "-1"}, {"Stripes": "many"},
++		{"StripesMax": "0"}, {"Stripes": "2", "StripesMax": "1"},
++	} {
++		values["Type"] = "telemost"
++		if _, err := transportSpecFromConf(confTransport{Name: "call", Values: values}); err == nil {
++			t.Fatalf("invalid lane configuration accepted: %v", values)
++		}
++	}
++	for _, values := range []map[string]string{
++		{"Type": "telemost"},
++		{"Type": "telemost", "Stripes": "auto", "StripesMax": "4"},
++		{"Type": "telemost", "Stripes": "3", "StripesMax": "4"},
++	} {
++		spec, err := transportSpecFromConf(confTransport{Name: "call", Values: values})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(values) == 1 && spec.Params != nil {
++			t.Fatal("absent options changed the upstream default")
++		}
++		if stripes, ok := values["Stripes"]; ok && spec.Params["stripes"] != stripes {
++			t.Fatal("explicit stripe mode changed")
++		}
++		if maximum, ok := values["StripesMax"]; ok && spec.Params["stripes_max"] != maximum {
++			t.Fatal("explicit maximum changed")
++		}
++	}
++}

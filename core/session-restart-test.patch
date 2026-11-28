@@ -1,0 +1,61 @@
+--- /dev/null
++++ b/transport/session_early_restart_test.go
+@@ -0,0 +1,58 @@
++package transport
++
++import (
++	"sync/atomic"
++	"testing"
++)
++
++func TestSessionRehandshakesWhenExitRestartsBeforeFirstPong(t *testing.T) {
++	_, alternates := KDFContexts(testSessionCtx, ContextPlaceholder, []ContextSource{
++		{Type: "mailru", URL: "https://example.invalid/mail-document", Priority: 100},
++		{Type: "boards", URL: "https://example.invalid/board", Priority: 90},
++		{Type: "cupsonline", URL: "room-fixture", Priority: 80},
++	})
++	for _, tc := range []struct {
++		name       string
++		alternates []string
++	}{
++		{name: "explicit_context"},
++		{name: "explicit_context_with_alternates", alternates: alternates},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			client, exit, _, ew := linkedSessions(t, "direct")
++			fastKeepalive(client, exit)
++			client.SetAlternateContexts(tc.alternates)
++			exit.SetAlternateContexts(tc.alternates)
++			// Suppress the first Pong rather than depending on scheduler timing:
++			// the old exit disappears before keepalive support can be detected.
++			exit.noPong = true
++			startPair(t, client, exit)
++			client.mu.Lock()
++			detected := client.peerKeepalive
++			client.mu.Unlock()
++			if detected {
++				t.Fatal("unexpected Pong before restart")
++			}
++			if err := exit.Stop(); err != nil {
++				t.Fatal(err)
++			}
++
++			restarted := restartOn(t, true, ew["direct"])
++			restarted.SetAlternateContexts(tc.alternates)
++			var receivedAtExit, receivedAtClient atomic.Int32
++			restarted.Receive(func([]byte) { receivedAtExit.Add(1) })
++			client.Receive(func([]byte) { receivedAtClient.Add(1) })
++			if err := restarted.Start(); err != nil {
++				t.Fatal(err)
++			}
++			eventually(t, "data to reach the restarted exit before any previous Pong", func() bool {
++				_ = client.Send(testIPv4(40, 6))
++				return receivedAtExit.Load() > 0
++			})
++			eventually(t, "data from the restarted exit to reach the existing client", func() bool {
++				_ = restarted.Send(testIPv4(40, 6))
++				return receivedAtClient.Load() > 0
++			})
++		})
++	}
++}

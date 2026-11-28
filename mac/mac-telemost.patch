@@ -1,0 +1,222 @@
+--- a/transport/yandex/telemost.go
++++ b/transport/yandex/telemost.go
+@@ -1176,7 +1176,7 @@
+ 	}
+ 	if envOrDefault("TELEMOST_SUB_BWE", "0") == "0" {
+ 		utils.Debugf("[Telemost] subscriber BWE feedback DISABLED (baseline)")
+-		return webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine)), nil
++		return telemostPhysicalAPI(webrtc.WithMediaEngine(mediaEngine))
+ 	}
+ 	// Register ONLY transport-cc: TWCC feedback needs the transport-wide
+ 	// sequence number on inbound RTP. Deliberately NOT MID or RID — pion
+@@ -1215,7 +1215,7 @@
+ 	}
+ 	utils.Debugf("[Telemost] subscriber BWE feedback ENABLED (TWCC+RR, nack=%s)",
+ 		envOrDefault("TELEMOST_SUB_NACK", "0"))
+-	return webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine), webrtc.WithInterceptorRegistry(ir)), nil
++	return telemostPhysicalAPI(webrtc.WithMediaEngine(mediaEngine), webrtc.WithInterceptorRegistry(ir))
+ }
+ 
+ // logSelectedPair logs the candidate pair ICE settled on, and every later
+@@ -1277,7 +1277,10 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-	api := webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine))
++	api, err := telemostPhysicalAPI(webrtc.WithMediaEngine(mediaEngine))
++	if err != nil {
++		return fmt.Errorf("create physical publisher API: %w", err)
++	}
+ 	pc, err := api.NewPeerConnection(config)
+ 	if err != nil {
+ 		return fmt.Errorf("create publisher PC: %w", err)
+--- /dev/null
++++ b/netbind/pion_darwin.go
+@@ -0,0 +1,163 @@
++package netbind
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"syscall"
++	"time"
++
++	piontransport "github.com/pion/transport/v5"
++	"github.com/pion/transport/v5/stdnet"
++)
++
++// PionPhysicalNet binds every ICE socket to the same physical interface as
++// the browser carrier sockets. Filtering ICE candidates alone would still let
++// STUN/TURN and media UDP follow a VPN-owned default route.
++func PionPhysicalNet() (piontransport.Net, error) {
++	if _, err := physicalEn0(); err != nil {
++		return nil, err
++	}
++	base, err := stdnet.NewNet()
++	if err != nil {
++		return nil, fmt.Errorf("Pion physical network: %w", err)
++	}
++	return &physicalPionNet{Net: base}, nil
++}
++
++type physicalPionNet struct{ piontransport.Net }
++
++var _ piontransport.Net = (*physicalPionNet)(nil)
++
++func physicalPionControl(prior func(string, string, syscall.RawConn) error) func(string, string, syscall.RawConn) error {
++	return func(network, address string, raw syscall.RawConn) error {
++		if prior != nil {
++			if err := prior(network, address, raw); err != nil {
++				return err
++			}
++		}
++		return darwinEn0Control(network, address, raw)
++	}
++}
++
++func (n *physicalPionNet) ListenPacket(network, address string) (net.PacketConn, error) {
++	return (&net.ListenConfig{Control: physicalPionControl(nil)}).ListenPacket(context.Background(), network, address)
++}
++
++func (n *physicalPionNet) ListenUDP(network string, address *net.UDPAddr) (piontransport.UDPConn, error) {
++	local := ":0"
++	if address != nil {
++		local = address.String()
++	}
++	conn, err := n.ListenPacket(network, local)
++	if err != nil {
++		return nil, err
++	}
++	udp, ok := conn.(*net.UDPConn)
++	if !ok {
++		_ = conn.Close()
++		return nil, fmt.Errorf("Pion expected a UDP socket, got %T", conn)
++	}
++	return udp, nil
++}
++
++func (n *physicalPionNet) ListenTCP(network string, address *net.TCPAddr) (piontransport.TCPListener, error) {
++	local := ":0"
++	if address != nil {
++		local = address.String()
++	}
++	listener, err := (&net.ListenConfig{Control: physicalPionControl(nil)}).Listen(context.Background(), network, local)
++	if err != nil {
++		return nil, err
++	}
++	tcp, ok := listener.(*net.TCPListener)
++	if !ok {
++		_ = listener.Close()
++		return nil, fmt.Errorf("Pion expected a TCP listener, got %T", listener)
++	}
++	return physicalPionTCPListener{TCPListener: tcp}, nil
++}
++
++type physicalPionTCPListener struct{ *net.TCPListener }
++
++func (l physicalPionTCPListener) AcceptTCP() (piontransport.TCPConn, error) {
++	return l.TCPListener.AcceptTCP()
++}
++
++func (n *physicalPionNet) Dial(network, address string) (net.Conn, error) {
++	return (&net.Dialer{Timeout: 30 * time.Second, Control: physicalPionControl(nil)}).Dial(network, address)
++}
++
++func (n *physicalPionNet) DialUDP(network string, local, remote *net.UDPAddr) (piontransport.UDPConn, error) {
++	if remote == nil {
++		return nil, fmt.Errorf("Pion UDP remote address is missing")
++	}
++	dialer := &net.Dialer{Timeout: 30 * time.Second, Control: physicalPionControl(nil)}
++	if local != nil {
++		dialer.LocalAddr = local
++	}
++	conn, err := dialer.Dial(network, remote.String())
++	if err != nil {
++		return nil, err
++	}
++	udp, ok := conn.(*net.UDPConn)
++	if !ok {
++		_ = conn.Close()
++		return nil, fmt.Errorf("Pion expected a UDP connection, got %T", conn)
++	}
++	return udp, nil
++}
++
++func (n *physicalPionNet) DialTCP(network string, local, remote *net.TCPAddr) (piontransport.TCPConn, error) {
++	if remote == nil {
++		return nil, fmt.Errorf("Pion TCP remote address is missing")
++	}
++	dialer := &net.Dialer{Timeout: 30 * time.Second, Control: physicalPionControl(nil)}
++	if local != nil {
++		dialer.LocalAddr = local
++	}
++	conn, err := dialer.Dial(network, remote.String())
++	if err != nil {
++		return nil, err
++	}
++	tcp, ok := conn.(*net.TCPConn)
++	if !ok {
++		_ = conn.Close()
++		return nil, fmt.Errorf("Pion expected a TCP connection, got %T", conn)
++	}
++	return tcp, nil
++}
++
++func (n *physicalPionNet) CreateDialer(original *net.Dialer) piontransport.Dialer {
++	var copy net.Dialer
++	if original != nil {
++		copy = *original
++	}
++	priorContext, priorControl := copy.ControlContext, copy.Control
++	// Go ignores Control whenever ControlContext is set. Keep the same
++	// precedence, then bind the socket as the final step so callers cannot
++	// accidentally bypass en0 with their own ControlContext.
++	copy.Control = nil
++	copy.ControlContext = func(ctx context.Context, network, address string, raw syscall.RawConn) error {
++		if priorContext != nil {
++			if err := priorContext(ctx, network, address, raw); err != nil {
++				return err
++			}
++		} else if priorControl != nil {
++			if err := priorControl(network, address, raw); err != nil {
++				return err
++			}
++		}
++		return darwinEn0Control(network, address, raw)
++	}
++	return n.Net.CreateDialer(&copy)
++}
++
++func (n *physicalPionNet) CreateListenConfig(original *net.ListenConfig) piontransport.ListenConfig {
++	var copy net.ListenConfig
++	if original != nil {
++		copy = *original
++	}
++	copy.Control = physicalPionControl(copy.Control)
++	return n.Net.CreateListenConfig(&copy)
++}
+--- /dev/null
++++ b/transport/yandex/telemost_net_darwin.go
+@@ -0,0 +1,21 @@
++package yandex
++
++import (
++	"fmt"
++
++	"github.com/p1neappleXpress/OpenFlux/netbind"
++	"github.com/pion/webrtc/v4"
++)
++
++// Every Telemost PeerConnection uses the browser's physical network. This
++// covers the publisher and both subscriber creation paths, including TURN.
++func telemostPhysicalAPI(options ...func(*webrtc.API)) (*webrtc.API, error) {
++	physical, err := netbind.PionPhysicalNet()
++	if err != nil {
++		return nil, fmt.Errorf("Telemost physical interface: %w", err)
++	}
++	var settings webrtc.SettingEngine
++	settings.SetNet(physical)
++	settings.SetInterfaceFilter(func(name string) bool { return name == "en0" })
++	return webrtc.NewAPI(append(options, webrtc.WithSettingEngine(settings))...), nil
++}

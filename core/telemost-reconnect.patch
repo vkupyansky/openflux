@@ -1,0 +1,149 @@
+--- a/transport/registry/registry.go
++++ b/transport/registry/registry.go
+@@ -13,7 +13,6 @@
+ 	"os"
+ 	"strconv"
+ 	"strings"
+-	"time"
+ 
+ 	"github.com/p1neappleXpress/OpenFlux/transport"
+ 	"github.com/p1neappleXpress/OpenFlux/transport/avito"
+@@ -158,8 +157,16 @@
+ 		maxLanes = n
+ 	}
+ 	g := yandex.NewTelemostGroup(str("cookies"), url, n, o.IsExit, o.Base)
+-	stripe := transport.NewStripedTransportAuto(g.Lanes(), g, maxLanes, auto)
+-	stripe.SetHealthDeadline(60 * time.Second)
++	return newRecoverableTelemostStripe(g.Lanes(), g, maxLanes, auto)
++}
++
++// Until the Session can recreate a terminally stopped carrier, keep Telemost's
++// existing WebRTC reconnect workers alive across idle or disconnected periods.
++// A stripe-wide Stop after 60 seconds makes that carrier permanently unusable
++// to its existing Session. This preserves the v0.7.3 reconnect lifetime policy.
++func newRecoverableTelemostStripe(lanes []transport.Transport, source transport.LaneSource, maxLanes int, auto bool) *transport.StripedTransport {
++	stripe := transport.NewStripedTransportAuto(lanes, source, maxLanes, auto)
++	stripe.SetHealthDeadline(0)
+ 	return stripe
+ }
+ 
+--- /dev/null
++++ b/transport/registry/telemost_reconnect_test.go
+@@ -0,0 +1,117 @@
++package registry
++
++import (
++	"bytes"
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/p1neappleXpress/OpenFlux/transport"
++)
++
++// reconnectLane models a raw carrier whose own reconnect work remains alive
++// while disconnected. It never accesses a provider or real network.
++type reconnectLane struct {
++	mu      sync.Mutex
++	receive func([]byte)
++	peer    *reconnectLane
++	up      atomic.Bool
++	stopped atomic.Bool
++	starts  atomic.Int32
++	stops   atomic.Int32
++}
++
++func (l *reconnectLane) Start() error            { l.starts.Add(1); return nil }
++func (l *reconnectLane) Stop() error             { l.stopped.Store(true); l.stops.Add(1); return nil }
++func (l *reconnectLane) Receive(cb func([]byte)) { l.mu.Lock(); l.receive = cb; l.mu.Unlock() }
++func (l *reconnectLane) IsConnected() bool       { return l.up.Load() && !l.stopped.Load() }
++func (l *reconnectLane) Stats() transport.TransportStats {
++	return transport.TransportStats{Connected: l.IsConnected()}
++}
++func (l *reconnectLane) Send(data []byte) error {
++	if !l.IsConnected() || !l.peer.IsConnected() {
++		return fmt.Errorf("fixture lane is disconnected")
++	}
++	l.peer.mu.Lock()
++	receive := l.peer.receive
++	l.peer.mu.Unlock()
++	if receive != nil {
++		receive(append([]byte(nil), data...))
++	}
++	return nil
++}
++
++func TestTelemostCarrierSurvivesIdleAndReconnect(t *testing.T) {
++	a, b := &reconnectLane{}, &reconnectLane{}
++	a.peer, b.peer = b, a
++	// Use the same constructor and policy as registry.New("telemost").
++	client := newRecoverableTelemostStripe([]transport.Transport{a}, nil, 1, false)
++	exit := newRecoverableTelemostStripe([]transport.Transport{b}, nil, 1, false)
++	atExit, atClient := make(chan []byte, 1), make(chan []byte, 1)
++	exit.Receive(func(data []byte) {
++		select {
++		case atExit <- data:
++		default:
++		}
++	})
++	client.Receive(func(data []byte) {
++		select {
++		case atClient <- data:
++		default:
++		}
++	})
++	if err := exit.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = exit.Stop() })
++	if err := client.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = client.Stop() })
++	if client.IsConnected() || exit.IsConnected() {
++		t.Fatal("disconnected lanes reported connected")
++	}
++	if err := client.Send([]byte("offline")); err == nil {
++		t.Fatal("offline traffic reported success")
++	}
++	// The removed v0.13 policy starts its all-dead clock at the first 5s
++	// statistics tick and terminally stops after another 60s. Wait beyond
++	// both that deadline and the following tick, without changing globals.
++	time.Sleep(72 * time.Second)
++	if a.stops.Load() != 0 || b.stops.Load() != 0 {
++		t.Fatal("idle Telemost carrier was terminally stopped")
++	}
++	a.up.Store(true)
++	b.up.Store(true)
++	if !client.IsConnected() || !exit.IsConnected() {
++		t.Fatal("carrier did not reflect its raw lane's reconnect")
++	}
++	payload := []byte("payload after raw reconnect")
++	if err := client.Send(payload); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case got := <-atExit:
++		if !bytes.Equal(got, payload) {
++			t.Fatal("reconnected forward traffic changed")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("no forward traffic after raw reconnect")
++	}
++	if err := exit.Send(payload); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case got := <-atClient:
++		if !bytes.Equal(got, payload) {
++			t.Fatal("reconnected reverse traffic changed")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("no reverse traffic after raw reconnect")
++	}
++	if a.starts.Load() != 1 || b.starts.Load() != 1 {
++		t.Fatal("recovery needed another Start")
++	}
++}

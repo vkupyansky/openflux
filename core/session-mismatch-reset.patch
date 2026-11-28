@@ -1,0 +1,118 @@
+--- a/transport/session.go
++++ b/transport/session.go
+@@ -42,6 +42,9 @@
+ 	candidate     *candidatePeer
+ 	candidateLast time.Time
+ 	nudgeLast     time.Time // the last hello an exit sent to a peer that spoke out of turn
++	// mismatchSince is when a ready client first heard the exit speak for another
++	// session (challenge mismatch) since it last heard its own; zero otherwise.
++	mismatchSince time.Time
+ 
+ 	links map[string]*transportLink
+ 	order []string
+@@ -693,6 +696,14 @@
+ 		if !s.exit && s.ready && s.peerKeepalive && s.peerSilentLocked() {
+ 			s.resetLocked()
+ 			utils.Infof("[SESSION] exit silent on every carrier for %v: handshaking again", s.linkTimeout)
++		}
++		// An exit that speaks only for another session is alive but will never
++		// answer this one: each side drops the other's packets as a challenge
++		// mismatch, and a client that has not seen a Pong yet never resets.
++		if !s.exit && s.ready && !s.mismatchSince.IsZero() &&
++			time.Since(s.mismatchSince) > s.linkTimeout && s.peerSilentLocked() {
++			s.resetLocked()
++			utils.Infof("[SESSION] exit answers another session on every carrier for %v: handshaking again", s.linkTimeout)
+ 		}
+ 		var quiet []*transportLink
+ 		if s.ready {
+@@ -721,6 +732,14 @@
+ 		}
+ 	}
+ 	return true
++}
++
++// noteMismatchLocked starts the clock of a client hearing the exit speak only
++// for another session.
++func (s *Session) noteMismatchLocked() {
++	if !s.exit && s.mismatchSince.IsZero() {
++		s.mismatchSince = time.Now()
++	}
+ }
+ 
+ func (s *Session) resetLocked() {
+@@ -730,6 +749,7 @@
+ 	s.sequence, s.highest, s.window = 0, 0, replayWindow{}
+ 	s.peerKeepalive = false
+ 	s.candidate = nil
++	s.mismatchSince = time.Time{}
+ 	if _, err := rand.Read(s.local[:]); err != nil {
+ 		utils.Debugf("[SESSION] new challenge: %v", err)
+ 	}
+@@ -1519,6 +1539,7 @@
+ 	}
+ 	if env.Local != s.peer || env.Peer != s.local {
+ 		s.cntDataDrop.Add(1)
++		s.noteMismatchLocked()
+ 		s.mu.Unlock()
+ 		utils.Debugf("[SESSION] IPv4 from %q dropped: challenge mismatch", link.name)
+ 		return
+@@ -1538,6 +1559,7 @@
+ 		return
+ 	}
+ 	link.lastHeard = time.Now()
++	s.mismatchSince = time.Time{}
+ 	cb := s.dataCallback
+ 	s.mu.Unlock()
+ 	n := s.cntDataRecv.Add(1)
+@@ -1566,11 +1588,13 @@
+ 		return
+ 	}
+ 	if env.Local != s.peer || env.Peer != s.local {
++		s.noteMismatchLocked()
+ 		s.mu.Unlock()
+ 		utils.Debugf("[SESSION] control from %q dropped: challenge mismatch", link.name)
+ 		return
+ 	}
+ 	link.lastHeard = time.Now()
++	s.mismatchSince = time.Time{}
+ 	switch env.Control.Subtype {
+ 	case control.SubtypeLinkPing:
+ 		noPong := s.noPong
+--- /dev/null
++++ b/transport/session_mismatch_test.go
+@@ -0,0 +1,35 @@
++package transport
++
++import (
++	"crypto/rand"
++	"testing"
++)
++
++// After a confused failover the exit can end up ready in another session than
++// the client: each side drops the other's packets as a challenge mismatch. The
++// exit is not silent (its LinkPings keep coming), and a client that never got a
++// Pong never took the silent-exit reset either, so both stayed stuck for good.
++// The client must handshake again and the two must agree on one session.
++func TestClientRehandshakesWhenExitSpeaksForAnotherSession(t *testing.T) {
++	client, exit, _, _ := linkedSessions(t, "direct")
++	fastKeepalive(client, exit)
++	exit.noPong = true // the client never learns that this exit answers keepalives
++	startPair(t, client, exit)
++
++	exit.mu.Lock()
++	if _, err := rand.Read(exit.local[:]); err != nil {
++		exit.mu.Unlock()
++		t.Fatal(err)
++	}
++	exit.mu.Unlock()
++
++	eventually(t, "client and exit to agree on one session again", func() bool {
++		client.mu.Lock()
++		cReady, cLocal, cPeer := client.ready, client.local, client.peer
++		client.mu.Unlock()
++		exit.mu.Lock()
++		eReady, eLocal, ePeer := exit.ready, exit.local, exit.peer
++		exit.mu.Unlock()
++		return cReady && eReady && cPeer == eLocal && ePeer == cLocal
++	})
++}

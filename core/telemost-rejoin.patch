@@ -1,0 +1,388 @@
+--- a/transport/yandex/telemost.go
++++ b/transport/yandex/telemost.go
+@@ -181,6 +181,10 @@
+ 
+ 	lastSigPayload atomic.Value
+ 	lastSigAt      atomic.Int64
++
++	wsLoops     atomic.Int32 // signalling loops alive: a dial, a read loop or a reconnect wait
++	staleInfo   atomic.Bool  // the joined participant is spent: fetch a new one before the next dial
++	telemetryOn atomic.Bool  // one telemetry loop at a time, however often the conference is rejoined
+ 
+ 	batchSize     int
+ 	batchTimeout  time.Duration
+@@ -288,6 +292,8 @@
+ 		return fmt.Errorf("failed to get connection info: %w", err)
+ 	}
+ 	t.connectWS(0)
++	done := t.Done()
++	utils.SafeGo("telemost.rejoin", func() { t.rejoinLoop(done) })
+ 	utils.SafeGo("telemost.writer", t.writerLoop)
+ 	utils.SafeGo("telemost.keepalive", t.keepAliveLoop)
+ 	utils.Debugf("[Telemost] Start() complete")
+@@ -385,12 +391,22 @@
+ 	if !t.IsRunning() {
+ 		return
+ 	}
++	t.wsLoops.Add(1)
+ 	go func() {
++		defer t.wsLoops.Add(-1)
+ 		defer func() {
+ 			if r := recover(); r != nil {
+ 				utils.Debugf("[Telemost] panic in connectWS: %v", r)
+ 			}
+ 		}()
++		if t.staleInfo.Load() {
++			if err := t.refreshConnectionInfo(); err != nil {
++				utils.Infof("[Telemost] rejoin: %v [%s]", err, roleStr(t.isExitNode))
++				t.scheduleReconnect(attempt)
++				return
++			}
++			t.staleInfo.Store(false)
++		}
+ 		headers := http.Header{}
+ 		headers.Set("User-Agent", telemostUserAgent)
+ 		headers.Set("Origin", "https://telemost.yandex.ru")
+@@ -414,6 +430,7 @@
+ 			utils.Debugf("[Telemost] sendHello: %v", err)
+ 			_ = conn.Close()
+ 			t.SetConnected(false)
++			t.staleInfo.Store(true)
+ 			t.scheduleReconnect(attempt)
+ 			return
+ 		}
+@@ -424,6 +441,9 @@
+ 				utils.Debugf("[Telemost] read error: %v", err)
+ 				t.SetConnected(false)
+ 				_ = conn.Close()
++				// The SFU refuses a second hello of the same participant
++				// (close 4000 TIE-0003): every redial needs a new one.
++				t.staleInfo.Store(true)
+ 				next := attempt
+ 				if time.Since(connectedAt) > 15*time.Second {
+ 					next = -1
+@@ -867,7 +887,12 @@
+ 					iv = time.Duration(ms) * time.Millisecond
+ 				}
+ 			}
+-			utils.SafeGo("telemost.telemetry", func() { t.telemetryLoop(iv) })
++			if t.telemetryOn.CompareAndSwap(false, true) {
++				utils.SafeGo("telemost.telemetry", func() {
++					defer t.telemetryOn.Store(false)
++					t.telemetryLoop(iv)
++				})
++			}
+ 		}
+ 		if v := os.Getenv("TELEMOST_SLOTS_KEEPALIVE_SEC"); v != "" {
+ 			if sec, _ := strconv.Atoi(v); sec > 0 {
+@@ -1281,6 +1306,9 @@
+ 	pc, err := api.NewPeerConnection(config)
+ 	if err != nil {
+ 		return fmt.Errorf("create publisher PC: %w", err)
++	}
++	if old := t.publisherPC; old != nil {
++		_ = old.Close() // a rejoin: the SFU has forgotten the previous one
+ 	}
+ 	t.publisherPC = pc
+ 	t.pubSeq.Store(1)
+@@ -2138,6 +2166,9 @@
+ 		}
+ 	}
+ 
++	if old := t.subscriberPC; old != nil {
++		_ = old.Close() // a rejoin: the SFU has forgotten the previous one
++	}
+ 	t.subscriberPC = pc
+ 	t.subSeq.Store(1)
+ 	t.sdpSemantics = webrtc.SDPSemanticsUnifiedPlan
+@@ -3109,11 +3140,14 @@
+ 		}
+ 		return out
+ 	}
++	// Done is taken once: a later Start makes a new channel, and a loop of
++	// the previous run must still end.
++	done := t.Done()
+ 	tick := time.NewTicker(interval)
+ 	defer tick.Stop()
+ 	for {
+ 		select {
+-		case <-t.Done():
++		case <-done:
+ 			return
+ 		case <-tick.C:
+ 		}
+--- /dev/null
++++ b/transport/yandex/telemost_rejoin.go
+@@ -0,0 +1,125 @@
++package yandex
++
++import (
++	"time"
++
++	"github.com/google/uuid"
++	"github.com/pion/webrtc/v4"
++
++	"github.com/p1neappleXpress/OpenFlux/utils"
++)
++
++// A Telemost lane only rebuilds its PeerConnections when the signalling
++// socket drops and a new serverHello arrives, and the SFU refuses to welcome
++// the same participant twice (close 4000 TIE-0003): a redial with the
++// connection info fetched at Start never got back in. Media that fails or is
++// closed while the socket stays up, or a signalling loop that has ended, also
++// leaves the lane "running" with dead connections for good: a node was seen
++// serving no Telemost traffic for two days until it was restarted. Every
++// redial now joins as a new participant, and the watchdog rejoins the
++// conference after a sustained outage.
++const (
++	telemostWatchEvery  = 5 * time.Second
++	telemostRejoinAfter = 45 * time.Second
++)
++
++type rejoinKind int
++
++const (
++	rejoinNone      rejoinKind = iota
++	rejoinReconnect            // drop the socket: its own loop dials again and a new serverHello rebuilds the media
++	rejoinFresh                // no signalling loop is left: fetch the conference again and dial
++)
++
++// telemostWatch tracks one outage of a lane.
++type telemostWatch struct {
++	since time.Time // start of the current outage, zero while healthy
++}
++
++// step decides on one watchdog tick. loops is the number of signalling loops
++// alive, wsUp whether the socket is connected, mediaDead whether a
++// PeerConnection has failed or been closed. It returns the action and how
++// long the outage has lasted. After an action the next one waits a full
++// period, so a rejoin that is still in progress is not interrupted.
++func (w *telemostWatch) step(now time.Time, loops int32, wsUp, mediaDead bool) (rejoinKind, time.Duration) {
++	if wsUp && !mediaDead {
++		w.since = time.Time{}
++		return rejoinNone, 0
++	}
++	if w.since.IsZero() {
++		w.since = now
++		return rejoinNone, 0
++	}
++	outage := now.Sub(w.since)
++	if outage < telemostRejoinAfter {
++		return rejoinNone, outage
++	}
++	switch {
++	case loops <= 0:
++		w.since = now
++		return rejoinFresh, outage
++	case wsUp:
++		w.since = now
++		return rejoinReconnect, outage
++	default:
++		// The socket is down and its own loop is still dialling.
++		return rejoinNone, outage
++	}
++}
++
++// telemostFetchInfo joins the conference as a new participant; tests replace it.
++var telemostFetchInfo = (*TelemostTransport).getConnectionInfo
++
++// refreshConnectionInfo fetches a new participant. A new idempotency key keeps
++// the API from answering with the participant that has just been refused.
++func (t *TelemostTransport) refreshConnectionInfo() error {
++	t.idempotencyKey = uuid.New().String()
++	return telemostFetchInfo(t)
++}
++
++// pcDead reports a PeerConnection that can never carry data again. A missing
++// one is not dead: it is made when the next serverHello arrives.
++func pcDead(pc *webrtc.PeerConnection) bool {
++	if pc == nil {
++		return false
++	}
++	switch pc.ConnectionState() {
++	case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
++		return true
++	}
++	return false
++}
++
++func (t *TelemostTransport) rejoinLoop(done <-chan struct{}) {
++	var w telemostWatch
++	tick := time.NewTicker(telemostWatchEvery)
++	defer tick.Stop()
++	for {
++		select {
++		case <-done:
++			return
++		case now := <-tick.C:
++			if !t.IsRunning() {
++				return
++			}
++			dead := pcDead(t.publisherPC) || pcDead(t.subscriberPC)
++			kind, outage := w.step(now, t.wsLoops.Load(), t.IsConnected(), dead)
++			switch kind {
++			case rejoinReconnect:
++				utils.Infof("[Telemost] media dead for %s while signalling is up: rejoining the conference [%s]",
++					outage.Round(time.Second), roleStr(t.isExitNode))
++				t.connMu.Lock()
++				conn := t.conn
++				t.connMu.Unlock()
++				if conn != nil {
++					_ = conn.Close()
++				}
++			case rejoinFresh:
++				utils.Infof("[Telemost] no signalling for %s and no loop left: rejoining the conference [%s]",
++					outage.Round(time.Second), roleStr(t.isExitNode))
++				t.staleInfo.Store(true)
++				t.connectWS(0)
++			}
++		}
++	}
++}
+--- /dev/null
++++ b/transport/yandex/telemost_rejoin_test.go
+@@ -0,0 +1,144 @@
++package yandex
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/gorilla/websocket"
++	"github.com/pion/webrtc/v4"
++
++	"github.com/p1neappleXpress/OpenFlux/transport"
++)
++
++func TestTelemostWatchRejoinsOnlyAfterSustainedOutage(t *testing.T) {
++	start := time.Unix(1_800_000_000, 0)
++	at := func(d time.Duration) time.Time { return start.Add(d) }
++
++	var w telemostWatch
++	if k, _ := w.step(at(0), 1, true, true); k != rejoinNone {
++		t.Fatalf("first dead tick acted: %v", k)
++	}
++	if k, _ := w.step(at(telemostRejoinAfter-time.Second), 1, true, true); k != rejoinNone {
++		t.Fatalf("acted before %s: %v", telemostRejoinAfter, k)
++	}
++	k, outage := w.step(at(telemostRejoinAfter), 1, true, true)
++	if k != rejoinReconnect || outage != telemostRejoinAfter {
++		t.Fatalf("dead media with the socket up: got %v after %s, want a reconnect", k, outage)
++	}
++	if k, _ := w.step(at(telemostRejoinAfter+telemostWatchEvery), 1, true, true); k != rejoinNone {
++		t.Fatalf("acted again before the rejoin had a full period: %v", k)
++	}
++	if k, _ := w.step(at(2*telemostRejoinAfter), 1, true, true); k != rejoinReconnect {
++		t.Fatalf("a rejoin that did not help was not repeated: %v", k)
++	}
++}
++
++func TestTelemostWatchHealthyResetsOutage(t *testing.T) {
++	start := time.Unix(1_800_000_000, 0)
++	var w telemostWatch
++	w.step(start, 1, true, true)
++	if k, _ := w.step(start.Add(30*time.Second), 1, true, false); k != rejoinNone {
++		t.Fatalf("healthy tick acted: %v", k)
++	}
++	if k, _ := w.step(start.Add(50*time.Second), 1, true, true); k != rejoinNone {
++		t.Fatalf("a new outage reused the old start: %v", k)
++	}
++}
++
++func TestTelemostWatchLeavesDiallingLoopAlone(t *testing.T) {
++	start := time.Unix(1_800_000_000, 0)
++	var w telemostWatch
++	w.step(start, 1, false, false)
++	if k, _ := w.step(start.Add(10*telemostRejoinAfter), 1, false, false); k != rejoinNone {
++		t.Fatalf("interfered with a signalling loop that is still dialling: %v", k)
++	}
++}
++
++func TestTelemostWatchRestartsWhenNoLoopIsLeft(t *testing.T) {
++	start := time.Unix(1_800_000_000, 0)
++	var w telemostWatch
++	w.step(start, 0, false, true)
++	if k, _ := w.step(start.Add(telemostRejoinAfter), 0, false, true); k != rejoinFresh {
++		t.Fatalf("no signalling loop and dead media: got %v, want a fresh rejoin", k)
++	}
++}
++
++func TestPCDeadOnlyForFailedOrClosed(t *testing.T) {
++	if pcDead(nil) {
++		t.Fatal("a PeerConnection not made yet counts as dead")
++	}
++	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if pcDead(pc) {
++		t.Fatalf("new PeerConnection (%s) counts as dead", pc.ConnectionState())
++	}
++	if err := pc.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if !pcDead(pc) {
++		t.Fatalf("closed PeerConnection (%s) does not count as dead", pc.ConnectionState())
++	}
++}
++
++// The SFU closes a second hello of a participant with 4000 TIE-0003. A redial
++// must join as a new participant (a new connection info under a new
++// idempotency key), or the lane never gets back into the conference.
++func TestTelemostRedialJoinsAsNewParticipant(t *testing.T) {
++	var dials atomic.Int32
++	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		conn, err := upgrader.Upgrade(w, r, nil)
++		if err != nil {
++			return
++		}
++		dials.Add(1)
++		_, _, _ = conn.ReadMessage() // the hello
++		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(4000, "TIE-0003"), time.Now().Add(time.Second))
++		_ = conn.Close()
++	}))
++	defer server.Close()
++	wsURL := "ws" + strings.TrimPrefix(server.URL, "http")
++
++	var mu sync.Mutex
++	var keys []string
++	previous := telemostFetchInfo
++	telemostFetchInfo = func(tr *TelemostTransport) error {
++		mu.Lock()
++		keys = append(keys, tr.idempotencyKey)
++		mu.Unlock()
++		tr.mediaServerURL = wsURL
++		return nil
++	}
++	defer func() { telemostFetchInfo = previous }()
++
++	tr := NewTelemostTransport("", "https://telemost.yandex.ru/j/12345678", true, transport.DefaultConfig())
++	tr.mediaServerURL = wsURL
++	first := tr.idempotencyKey
++	if err := tr.BaseTransport.Start(); err != nil {
++		t.Fatal(err)
++	}
++	tr.connectWS(0)
++	deadline := time.Now().Add(10 * time.Second)
++	for dials.Load() < 2 && time.Now().Before(deadline) {
++		time.Sleep(20 * time.Millisecond)
++	}
++	_ = tr.Stop()
++	if dials.Load() < 2 {
++		t.Fatalf("no redial after the SFU refused the participant (dials=%d)", dials.Load())
++	}
++	mu.Lock()
++	defer mu.Unlock()
++	if len(keys) == 0 {
++		t.Fatal("the redial reused the participant the SFU had just refused")
++	}
++	if keys[0] == first {
++		t.Fatal("the new participant was asked for under the spent idempotency key")
++	}
++}

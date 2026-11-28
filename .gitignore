@@ -1,0 +1,5 @@
+/openflux-linux-amd64
+/openflux-mac
+/.env
+/.local/
+/.DS_Store

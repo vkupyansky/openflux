@@ -1,0 +1,512 @@
+--- a/transport/striped.go
++++ b/transport/striped.go
+@@ -5,6 +5,7 @@
+ 	"encoding/json"
+ 	"fmt"
+ 	"math"
++	"math/bits"
+ 	mrand "math/rand"
+ 	"os"
+ 	"strconv"
+@@ -908,14 +909,10 @@
+ 
+ 	laneTx  [maxStripeLanes]uint64 // transmissions per lane, in send order
+ 	laneAck [maxStripeLanes]uint64 // highest of them known delivered
+-	// laneFly counts the pieces still in the ring whose last transmission
+-	// went out on each lane. laneTx-laneAck alone never comes down for a
+-	// lane whose pieces nobody acks: after a receiver that went away (a
+-	// client gone for hours while the exit's keepalives kept going out) it
+-	// stayed at the window for good and the lane never sent again, to the
+-	// next receiver either.
+-	laneFly [maxStripeLanes]int
+-	lane    [maxStripeLanes]laneState
++	// laneFlight counts live pieces sent on each lane, independently of the
++	// loss-order frontiers above. Expired pieces must release their credits.
++	laneFlight [maxStripeLanes]int
++	lane       [maxStripeLanes]laneState
+ 
+ 	srtt, rttvar time.Duration
+ 	minRTT       time.Duration
+@@ -955,10 +952,13 @@
+ 	dupAt   time.Time
+ 	lane    uint8
+ 	laneIdx uint64 // laneTx[lane] when it last left
+-	flying  bool   // counted in laneFly[lane]
+-	at      time.Time
+-	born    time.Time // when it first left
+-	tries   uint8
++	// A retransmitted piece can occupy one credit on several lanes. Keep
++	// each until this piece is acked or given up; repeat sends on one lane
++	// do not consume another credit. Spare-room copies keep their old policy.
++	flightLanes uint64
++	at          time.Time
++	born        time.Time // when it first left
++	tries       uint8
+ }
+ 
+ // txRingSize bounds the pieces in flight (about 2 s at 11 full lanes).
+@@ -1005,12 +1005,18 @@
+ 	ls := &q.lane[i]
+ 	if allowed := ls.allow(now); max-len(out) > allowed {
+ 		max = len(out) + allowed
++	}
++	// Pacing/caller capacity applies to every send. Window capacity is
++	// separate: a retry on a lane that already holds this piece's credit
++	// needs no new slot, even when that lane's window is full.
++	room := math.MaxInt32
++	if ls.winOn {
++		room = ls.winRoom(q.laneFlight[i])
+ 	}
++	// Extra retransmission capacity must not expand the old spare-copy budget.
++	spareMax := max
+ 	if ls.winOn {
+-		inflight := q.laneInflight(i)
+-		if room := ls.winRoom(inflight); max-len(out) > room {
+-			max = len(out) + room
+-		}
++		spareMax = min(max, len(out)+room)
+ 	}
+ 	dead := ls.dead(now) && q.othersAlive(i, now)
+ 	if dead {
+@@ -1021,14 +1027,16 @@
+ 			// comes back into seconds of heavy loss. A copy that arrives may
+ 			// fill a hole; the far end drops the rest.
+ 			n := len(out)
+-			out = q.copies(i, max-1, now, out)
++			// Preserve the previous spare-copy budget; copies do not gain
++			// the already-credited retransmission exemption.
++			out = q.copies(i, spareMax-1, now, out)
+ 			ls.tokens -= float64(len(out) - n) // paced, but no loss is tracked on copies
+ 		}
+ 		if now.Sub(ls.probeAt) < 100*time.Millisecond {
+ 			return out
+ 		}
+ 		ls.probeAt = now
+-		max = len(out) + 1 // one new piece: if it arrives, the lane is back
++		max = min(max, len(out)+1) // one probe, still within pacing and window
+ 	}
+ 	start := len(out)
+ 	if !dead && len(q.rtxQ) > 0 {
+@@ -1043,7 +1051,8 @@
+ 			}
+ 			// ...but not for long: the others may be failing too.
+ 			mine := others && int(e.lane) == i && now.Sub(e.at) < 2*q.rto()
+-			if len(out) >= max || mine {
++			newCredit := e.flightLanes&(uint64(1)<<uint(i)) == 0
++			if len(out) >= max || mine || (newCredit && room == 0) {
+ 				keep = append(keep, sq)
+ 				continue
+ 			}
+@@ -1057,12 +1066,15 @@
+ 				utils.Debugf("[STRIPE] seq %d: 4th send, now on lane %d (was lane %d, %s ago)", sq, i, e.lane, now.Sub(e.at).Round(time.Millisecond))
+ 			}
+ 			q.stamp(e, i, now)
++			if newCredit && ls.winOn {
++				room--
++			}
+ 			q.rtx++
+ 			out = append(out, e.buf)
+ 		}
+ 		q.rtxQ = keep
+ 	}
+-	for len(out) < max {
++	for len(out) < max && room > 0 {
+ 		if q.seq+1-q.low >= txRingSize {
+ 			break // the ring is full of pieces in flight
+ 		}
+@@ -1077,13 +1089,19 @@
+ 		binary.BigEndian.PutUint32(buf[5:9], q.low)
+ 		copy(buf[stripeHeader:], p)
+ 		e := &q.ring[q.seq%txRingSize]
++		// The ring window normally guarantees this slot is retired. Clear
++		// any retained credit before reuse, so it cannot belong to a new seq.
++		q.releaseFlight(e)
+ 		*e = txEntry{seq: q.seq, buf: buf, ok: true, tries: 1, born: now}
+ 		q.stamp(e, i, now)
++		if ls.winOn {
++			room--
++		}
+ 		q.pieces++
+ 		out = append(out, buf)
+ 	}
+ 	if len(out) < max && !dead && dupOn && !q.noDups {
+-		out = q.duplicates(i, max, now, out)
++		out = q.duplicates(i, spareMax, now, out)
+ 	}
+ 	// Held back: everything the tick allowed went out - by the pace or, at
+ 	// the ceiling, by the lane's clock.
+@@ -1163,27 +1181,28 @@
+ }
+ 
+ func (q *sender) stamp(e *txEntry, lane int, now time.Time) {
+-	q.land(e)
++	bit := uint64(1) << uint(lane)
++	if e.flightLanes&bit == 0 {
++		e.flightLanes |= bit
++		q.laneFlight[lane]++
++	}
+ 	q.laneTx[lane]++
+-	q.laneFly[lane]++
+-	e.lane, e.laneIdx, e.at, e.flying = uint8(lane), q.laneTx[lane], now, true
++	e.lane, e.laneIdx, e.at = uint8(lane), q.laneTx[lane], now
+ }
+ 
+-// land takes a piece off its lane's count: acked, given up or about to be
+-// resent.
+-func (q *sender) land(e *txEntry) {
+-	if e.flying {
+-		q.laneFly[e.lane]--
+-		e.flying = false
++// releaseFlight retires a piece's window credits exactly once. All callers
++// hold q.mu. Do not change laneTx/laneAck: they describe transmission order
++// for loss detection and RTT, not how many live pieces occupy the window.
++func (q *sender) releaseFlight(e *txEntry) {
++	lanes := e.flightLanes
++	e.flightLanes = 0
++	for lanes != 0 {
++		i := bits.TrailingZeros64(lanes)
++		q.laneFlight[i]--
++		lanes &= lanes - 1
+ 	}
+ }
+ 
+-// laneInflight is how much of lane i's window is taken: its transmissions
+-// not known delivered, but no more than the pieces really in flight on it.
+-func (q *sender) laneInflight(i int) int {
+-	return min(int(q.laneTx[i]-q.laneAck[i]), q.laneFly[i])
+-}
+-
+ // nextPiece cuts the next piece ([flag][bytes]) off the queue.
+ func (q *sender) nextPiece(now time.Time) []byte {
+ 	if q.cur == nil {
+@@ -1297,7 +1316,6 @@
+ 			return
+ 		}
+ 		e.ok, e.buf = false, nil
+-		q.land(e)
+ 		q.delivered++
+ 		d := now.Sub(e.at)
+ 		// Which copy came in is unknown when there were several: a resent
+@@ -1320,6 +1338,7 @@
+ 		if e.tries == 1 && original {
+ 			q.lane[e.lane].winSample(d, now)
+ 		}
++		q.releaseFlight(e)
+ 	}
+ 	for ; seqBefore(q.low, cum); q.low++ {
+ 		acked(q.low)
+@@ -1412,8 +1431,8 @@
+ 			// Nobody has acked it for this long: the receiver skipped the
+ 			// hole long ago, or is gone. Resending it forever would only
+ 			// keep the lanes busy and the ring full.
++			q.releaseFlight(e)
+ 			e.ok, e.buf, e.queued = false, nil, false
+-			q.land(e)
+ 			q.gaveUp++
+ 			continue
+ 		}
+@@ -1523,7 +1542,7 @@
+ 		inflight: int(q.seq + 1 - q.low), queueBytes: q.queueBytes, srtt: q.srtt, rto: q.rto()}
+ 	for i := range q.lane {
+ 		st.laneLoss[i], st.laneRate[i], st.laneDead[i] = q.lane[i].loss, q.lane[i].rate, q.lane[i].dead(time.Now())
+-		st.laneWin[i], st.laneFlight[i], st.laneRTT[i] = q.lane[i].win, q.laneInflight(i), q.lane[i].lrtt
++		st.laneWin[i], st.laneFlight[i], st.laneRTT[i] = q.lane[i].win, q.laneFlight[i], q.lane[i].lrtt
+ 	}
+ 	if len(q.queue) > 0 {
+ 		st.queueDelay = time.Since(q.queue[0].at)
+--- /dev/null
++++ b/transport/lane_credit_recovery_test.go
+@@ -0,0 +1,293 @@
++package transport
++
++import (
++	"encoding/binary"
++	"testing"
++	"time"
++)
++
++func TestLaneWindowRecoversCreditAfterGiveUp(t *testing.T) {
++	for _, windows := range []bool{false, true} {
++		name := "legacy-no-window"
++		if windows {
++			name = "v13-lane-window"
++		}
++		t.Run(name, func(t *testing.T) {
++			var q sender
++			q.init()
++			q.lane[0].winOn = windows
++			q.lane[0].noPace = true
++			q.giveUp = 13 * time.Second
++			now := time.Now()
++			for i := 0; i < laneWinInit; i++ {
++				q.enqueue([]byte{byte(i)})
++			}
++			if n := len(q.pull(0, laneWinInit, now)); n != laneWinInit {
++				t.Fatalf("initial sends=%d", n)
++			}
++			later := now.Add(14 * time.Second)
++			q.detectLoss(later)
++			if q.low != q.seq+1 {
++				t.Fatal("expired pieces still occupy ring")
++			}
++			if !q.enqueue([]byte("new peer hello")) {
++				t.Fatal("enqueue failed")
++			}
++			out := q.pull(0, 1, later)
++			if len(out) == 0 {
++				t.Fatalf("ring empty but new peer is blocked: laneTx=%d laneAck=%d win=%.0f", q.laneTx[0], q.laneAck[0], q.lane[0].win)
++			}
++		})
++	}
++}
++
++func laneCreditACK(cum, hi uint32) []byte {
++	b := make([]byte, ackHeader)
++	b[0] = stripeAckMagic
++	binary.BigEndian.PutUint32(b[1:5], cum)
++	binary.BigEndian.PutUint32(b[5:9], hi)
++	return b
++}
++
++func TestLaneCreditsOnlyRetireExpiredPieces(t *testing.T) {
++	var q sender
++	q.init()
++	q.lane[0].winOn = true
++	q.lane[0].noPace = true
++	q.giveUp = 13 * time.Second
++	now := time.Now()
++	for i := 0; i < laneWinInit; i++ {
++		q.enqueue([]byte{byte(i)})
++	}
++	first := q.seq + 1
++	if n := len(q.pull(0, laneWinInit, now)); n != laneWinInit {
++		t.Fatal(n)
++	}
++	for seq := first + laneWinInit/2; seq != q.seq+1; seq++ {
++		q.ring[seq%txRingSize].born = now.Add(10 * time.Second)
++	}
++	later := now.Add(14 * time.Second)
++	q.detectLoss(later)
++	if q.laneFlight[0] != laneWinInit/2 {
++		t.Fatalf("flight=%d, want half live", q.laneFlight[0])
++	}
++	for i := 0; i < laneWinInit; i++ {
++		q.enqueue([]byte("new-data"))
++	}
++	// Retries consume pacing/caller budget but reuse their existing credits;
++	// the same pull can then use the freed half-window for new pieces.
++	if n := len(q.pull(0, laneWinInit, later)); n != laneWinInit {
++		t.Fatalf("retry plus new data pulled %d pieces", n)
++	}
++	if q.laneFlight[0] != laneWinInit {
++		t.Fatalf("new data failed to use released credits: %d", q.laneFlight[0])
++	}
++	if out := q.pull(0, laneWinInit, later); len(out) != 0 {
++		t.Fatal("overcommitted a full lane window")
++	}
++	q.onAck(laneCreditACK(first+laneWinInit/2, first+laneWinInit/2-1), later)
++	if q.laneFlight[0] != laneWinInit {
++		t.Fatal("late ACK retired credits a second time")
++	}
++}
++
++func TestLaneCreditsTrackRetransmissionsWithoutChangingFrontiers(t *testing.T) {
++	for _, windows := range []bool{false, true} {
++		name := "legacy"
++		if windows {
++			name = "window"
++		}
++		t.Run(name, func(t *testing.T) {
++			var q sender
++			q.init()
++			for _, lane := range []int{0, 63} {
++				q.lane[lane].winOn = windows
++				q.lane[lane].noPace = true
++			}
++			now := time.Now()
++			q.enqueue([]byte("piece"))
++			if len(q.pull(0, 1, now)) != 1 {
++				t.Fatal("initial pull")
++			}
++			seq := q.seq
++			// Retransmit on lane 63, then on that same lane again.
++			q.detectLoss(now.Add(3 * time.Second))
++			if len(q.pull(63, 1, now.Add(3*time.Second))) != 1 {
++				t.Fatal("cross-lane retry")
++			}
++			q.detectLoss(now.Add(5 * time.Second))
++			if len(q.pull(63, 1, now.Add(5*time.Second))) != 1 {
++				t.Fatal("same-lane retry")
++			}
++			if q.laneFlight[0] != 1 || q.laneFlight[63] != 1 {
++				t.Fatalf("flight=%v", q.laneFlight)
++			}
++			if q.ring[seq%txRingSize].flightLanes != uint64(1)|(uint64(1)<<63) {
++				t.Fatal("lane63 mask was lost")
++			}
++			txBefore := q.laneTx
++			q.onAck(laneCreditACK(seq+1, seq), now.Add(6*time.Second))
++			if q.laneFlight[0] != 0 || q.laneFlight[63] != 0 {
++				t.Fatal("ACK did not retire both lane credits")
++			}
++			if q.laneTx != txBefore || q.laneAck[0] != 0 {
++				t.Fatal("credit retirement changed transmission/loss frontiers")
++			}
++			q.onAck(laneCreditACK(seq+1, seq), now.Add(7*time.Second))
++			q.releaseFlight(&q.ring[seq%txRingSize])
++			for _, n := range q.laneFlight {
++				if n != 0 {
++					t.Fatal("repeated release underflowed or retained credits")
++				}
++			}
++		})
++	}
++}
++
++func TestLaneCreditsLateACKDoesNotReleaseNewPiece(t *testing.T) {
++	var q sender
++	q.init()
++	q.lane[0].winOn = true
++	q.lane[0].noPace = true
++	q.giveUp = time.Second
++	now := time.Now()
++	q.enqueue([]byte("old"))
++	q.pull(0, 1, now)
++	old := q.seq
++	q.detectLoss(now.Add(2 * time.Second))
++	q.enqueue([]byte("new"))
++	q.pull(0, 1, now.Add(2*time.Second))
++	fresh := q.seq
++	if q.laneFlight[0] != 1 {
++		t.Fatal("fresh piece was not tracked")
++	}
++	q.onAck(laneCreditACK(old+1, old), now.Add(3*time.Second))
++	if q.laneFlight[0] != 1 || !q.ring[fresh%txRingSize].ok {
++		t.Fatal("late old ACK released fresh credit")
++	}
++	q.onAck(laneCreditACK(fresh+1, fresh), now.Add(4*time.Second))
++	if q.laneFlight[0] != 0 {
++		t.Fatal("fresh ACK did not retire credit")
++	}
++}
++
++func TestLaneCreditsAreReleasedBeforeRingSlotReuse(t *testing.T) {
++	var q sender
++	q.init()
++	q.lane[0].winOn = true
++	q.lane[0].noPace = true
++	next := q.seq + 1
++	old := next - txRingSize
++	// Defensive reuse also handles a retired slot whose credit bookkeeping
++	// has not yet been cleared; none may carry into its next sequence.
++	q.ring[next%txRingSize] = txEntry{seq: old, flightLanes: uint64(1) << 63}
++	q.laneFlight[63] = 1
++	q.enqueue([]byte("replacement"))
++	now := time.Now()
++	if len(q.pull(0, 1, now)) != 1 {
++		t.Fatal("replacement pull")
++	}
++	if q.laneFlight[63] != 0 || q.laneFlight[0] != 1 {
++		t.Fatal("old slot credits were retained")
++	}
++	q.onAck(laneCreditACK(old+1, old), now.Add(time.Second))
++	if q.laneFlight[0] != 1 {
++		t.Fatal("old ACK released reused slot credit")
++	}
++	q.onAck(laneCreditACK(next+1, next), now.Add(2*time.Second))
++	for _, n := range q.laneFlight {
++		if n != 0 {
++			t.Fatal("ring reuse leaked or underflowed credit")
++		}
++	}
++}
++
++func TestLaneWindowFullAllowsAlreadyCreditedRetransmission(t *testing.T) {
++	var q sender
++	q.init()
++	q.lane[0].winOn = true
++	q.lane[0].noPace = true
++	q.giveUp = 13 * time.Second
++	now := time.Now()
++	for i := 0; i < laneWinInit; i++ {
++		q.enqueue([]byte{byte(i)})
++	}
++	if n := len(q.pull(0, laneWinInit, now)); n != laneWinInit {
++		t.Fatal(n)
++	}
++	later := now.Add(3 * time.Second)
++	q.detectLoss(later)
++	before := q.laneFlight[0]
++	if n := len(q.pull(0, 5, later)); n != 5 {
++		t.Fatalf("full-window same-lane retransmissions=%d, want pacing/caller budget 5", n)
++	}
++	if q.laneFlight[0] != before {
++		t.Fatal("same-lane retransmission consumed extra credits")
++	}
++	// A credited retry still must obey the lane's pacing budget.
++	q.lane[0].noPace = false
++	q.lane[0].tokens = 0
++	q.lane[0].tokenAt = later
++	if out := q.pull(0, 5, later); len(out) != 0 {
++		t.Fatal("credited retransmission bypassed pacing")
++	}
++}
++
++func TestLaneWindowFullRefusesNewCrossLaneCredit(t *testing.T) {
++	var q sender
++	q.init()
++	q.giveUp = 13 * time.Second
++	for _, i := range []int{0, 1} {
++		q.lane[i].winOn = true
++		q.lane[i].noPace = true
++	}
++	now := time.Now()
++	for i := 0; i < laneWinInit; i++ {
++		q.enqueue([]byte("lane0"))
++	}
++	q.pull(0, laneWinInit, now)
++	second := q.seq + 1
++	for i := 0; i < laneWinInit; i++ {
++		q.enqueue([]byte("lane1"))
++	}
++	q.pull(1, laneWinInit, now)
++	later := now.Add(3 * time.Second)
++	q.detectLoss(later)
++	out := q.pull(1, 5, later)
++	if len(out) != 5 {
++		t.Fatalf("same-lane retries behind blocked cross-lane retries=%d", len(out))
++	}
++	for _, b := range out {
++		if seqBefore(binary.BigEndian.Uint32(b[1:5]), second) {
++			t.Fatal("cross-lane retry overcommitted full target lane")
++		}
++	}
++	if q.laneFlight[0] != laneWinInit || q.laneFlight[1] != laneWinInit {
++		t.Fatal("full windows gained credits")
++	}
++}
++
++func TestLaneWindowDeadProbeDoesNotOvercommitCredit(t *testing.T) {
++	var q sender
++	q.init()
++	q.lane[0].winOn = true
++	q.lane[0].noPace = true
++	now := time.Now()
++	for i := 0; i < laneWinInit; i++ {
++		q.enqueue([]byte("old"))
++	}
++	q.pull(0, laneWinInit, now)
++	later := now.Add(time.Second)
++	q.lane[1].started = true
++	q.lane[1].deliveredAt = later
++	q.enqueue([]byte("new probe"))
++	if !q.lane[0].dead(later) || !q.othersAlive(0, later) {
++		t.Fatal("fixture did not reach dead/probe branch")
++	}
++	if out := q.pull(0, 4, later); len(out) != 0 {
++		t.Fatal("dead-lane probe bypassed a full credit window")
++	}
++	if q.laneFlight[0] != laneWinInit {
++		t.Fatal("probe overcommitted credits")
++	}
++}

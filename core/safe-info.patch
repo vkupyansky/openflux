@@ -1,0 +1,112 @@
+--- a/transport/encrypted.go
++++ b/transport/encrypted.go
+@@ -323,8 +323,8 @@
+ 					prev := r.send
+ 					r.send = (r.send + 1) % len(keys)
+ 					if utils.Throttled("crypto.rotate."+r.side, 10*time.Second) {
+-						utils.Infof("[CRYPTO] no answer from the peer under KDF context %q for %v; trying %q",
+-							keys[prev].context, contextRotateEvery, keys[r.send].context)
++						utils.Infof("[CRYPTO] side=%s no answer under KDF context index %d for %v; trying index %d",
++							r.side, prev, contextRotateEvery, r.send)
+ 					}
+ 				}
+ 			}
+@@ -373,7 +373,6 @@
+ 
+ func (r *keyRing) adopt(idx int, heard bool) {
+ 	ctx := r.key(idx).context
+-	primary := r.key(0).context
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+ 	if heard {
+@@ -395,8 +394,8 @@
+ 	case idx == 0:
+ 		utils.Debugf("[CRYPTO] side=%s peer is back on the primary KDF context %q", r.side, ctx)
+ 	case utils.Throttled("crypto.adopt."+r.side, 10*time.Second):
+-		utils.Infof("[CRYPTO] peer derives its keys from KDF context %q, not %q as this side does: switched to it (both sides should be updated to the same core)",
+-			ctx, primary)
++		utils.Infof("[CRYPTO] side=%s peer confirmed alternate KDF context index %d; switched to it (both sides should use the same core)",
++			r.side, idx)
+ 	}
+ }
+ 
+@@ -416,8 +415,8 @@
+ 		utils.Infof("[CRYPTO] %d packets from the peer failed authentication after it had worked: another device with a different key, or old data replayed on the carrier", n)
+ 		return
+ 	}
+-	utils.Infof("[CRYPTO] %d packets from the peer failed authentication under all %d KDF contexts tried (primary %q, sha256 %s): the encryption key differs from the peer's",
+-		n, len(keys), keys[0].context, utils.Sha256Short([]byte(keys[0].context)))
++	utils.Infof("[CRYPTO] side=%s %d packets from the peer failed authentication under all %d KDF contexts tried: the encryption key differs from the peer's",
++		r.side, n, len(keys))
+ }
+ 
+ func deriveDirectionalKey(master []byte, label string) []byte {
+--- /dev/null
++++ b/transport/safe_info_test.go
+@@ -0,0 +1,66 @@
++package transport
++
++import (
++	"bytes"
++	"log"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/p1neappleXpress/OpenFlux/utils"
++)
++
++type safeInfoBuffer struct {
++	mu   sync.Mutex
++	data bytes.Buffer
++}
++
++func (b *safeInfoBuffer) Write(p []byte) (int, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.data.Write(p)
++}
++
++func (b *safeInfoBuffer) String() string {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.data.String()
++}
++
++func TestCryptoInfoDoesNotExposeContextOrDigest(t *testing.T) {
++	var output safeInfoBuffer
++	previous := log.Writer()
++	log.SetOutput(&output)
++	t.Cleanup(func() { log.SetOutput(previous) })
++	originalLevel := utils.Level()
++	utils.SetLevel(0)
++	t.Cleanup(func() { utils.SetLevel(originalLevel) })
++	primary := "https://example.invalid/private-room-primary"
++	alternate := "private-session-context-alternate"
++	ring := func(side string) *keyRing {
++		return &keyRing{keyStore: &keyStore{side: side, keys: []*contextKeys{
++			{context: primary}, {context: alternate},
++		}}}
++	}
++	rotating := ring("SAFE-ROTATE")
++	rotating.started = time.Now().Add(-time.Hour)
++	rotating.rotated = rotating.started
++	rotating.sendKeys()
++	ring("SAFE-ADOPT").adopt(1, true)
++	failing := ring("SAFE-FAIL")
++	for range 3 {
++		failing.failed()
++	}
++	got := output.String()
++	for _, side := range []string{"SAFE-ROTATE", "SAFE-ADOPT", "SAFE-FAIL"} {
++		if !strings.Contains(got, side) {
++			t.Fatalf("missing diagnostic for %s", side)
++		}
++	}
++	for _, value := range []string{primary, alternate, utils.Sha256Short([]byte(primary))} {
++		if strings.Contains(got, value) {
++			t.Fatal("INFO exposed private context or context digest")
++		}
++	}
++}

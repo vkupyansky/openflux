@@ -1,0 +1,16 @@
+--- a/transport/striped_test.go
++++ b/transport/striped_test.go
+@@ -9,12 +9,10 @@
+ )
+ 
+ func TestReorderBufferOrderAndSkip(t *testing.T) {
+-	old := holeDeadline
+-	holeDeadline = 100 * time.Millisecond
+-	defer func() { holeDeadline = old }()
+ 	var mu sync.Mutex
+ 	var got []byte
+ 	r := newReorderBuffer(func(b []byte, _ bool) { mu.Lock(); got = append(got, b[0]); mu.Unlock() })
++	r.hole = 100 * time.Millisecond
+ 	done := make(chan struct{})
+ 	defer close(done)
+ 	go r.run(done)
